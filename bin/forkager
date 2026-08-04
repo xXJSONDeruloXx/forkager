@@ -1,0 +1,19 @@
+#!/bin/sh
+set -eu
+
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+repo_root=$(CDPATH= cd -- "$script_dir/.." && pwd)
+existing_pythonpath=$(printenv PYTHONPATH || true)
+
+if [ -n "$existing_pythonpath" ]; then
+    PYTHONPATH="$repo_root/src:$existing_pythonpath"
+else
+    PYTHONPATH="$repo_root/src"
+fi
+export PYTHONPATH
+
+forkager_python=$(printenv FORKAGER_PYTHON || true)
+if [ -z "$forkager_python" ]; then
+    forkager_python=python3
+fi
+exec "$forkager_python" -m forkager.cli "$@"

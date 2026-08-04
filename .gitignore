@@ -1,0 +1,27 @@
+# Local build output
+target/
+dist/
+build/
+*.egg-info/
+.venv/
+__pycache__/
+*.pyc
+
+# Runtime/cache data
+.forkager/
+*.sqlite
+*.sqlite3
+*.db
+
+# Local environment and secrets
+.env
+.env.*
+!.env.example
+
+# Editor and OS noise
+.DS_Store
+.idea/
+.vscode/
+
+# Research material is disposable and must not be committed
+/tmp/forkager-research.*

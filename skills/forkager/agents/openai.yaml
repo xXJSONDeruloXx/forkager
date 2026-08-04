@@ -1,0 +1,4 @@
+interface:
+  display_name: "Forkager"
+  short_description: "Explore GitHub fork prior art"
+  default_prompt: "Use $forkager to find relevant unmerged work across this repository fork network."
