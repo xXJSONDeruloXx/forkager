@@ -67,6 +67,24 @@ Fresh-context agents exercised the CLI and skill read-only against public networ
 
 These runs also found a GitHub edge case: a compare response can omit `head_commit` for an equal/behind ref. Forkager fills that missing SHA from branch metadata and emits a warning if the fallback cannot resolve it. Patch requests are now bounded by an explicit aggregate byte budget and label partial patch output.
 
+## Local-project validation wave
+
+On 2026-08-04, six fresh maximum-reasoning Luna agents exercised the checkout from outside its directory against local projects in `/Users/kurt/Developer`: `decky-lsfg-vk`, `pi-mono`, `N64Recomp`, `OptiScaler`, `gamescope-valve`, and `bionic-fg`. They did not clone, edit, build, or execute those projects.
+
+The common workflow succeeded across all six: repository URL/slug normalization, bounded scan, branch inventory, explicit slash-ref comparison, changed-file retrieval, exact-SHA inspection, path filtering, patch budgets, and JSON error envelopes. The agents found useful prior art such as `The412Banner/bionic-fg:feat/fsr3-on-main`, `MVH26-Optiscaler/OptiScaler:feat/ml-scaler`, `ogdanimal/N64Recomp:chore/small-cmake-updates`, and `eugeniosegala/decky-lsfg-vk-experimental:main`.
+
+The wave exposed and drove fixes for:
+
+- exact-cap scans falsely emitting `network_limit`; direct scans now use one-record lookahead and only mark the cap when extra data is observed;
+- silent `--max-branches` truncation; selected and scan-level inventories now expose `truncated.branches`, `stats.partial`, and `branch_list_truncated`;
+- provider-omitted patch text; files now carry `patch_state=unavailable`, aggregate `unavailable.patches` is set, and `patch_unavailable` is warned separately from output truncation;
+- scan-level patch/file truncation warnings; default comparisons now pass through the same warning classifier as explicit comparisons;
+- missing `repository.default_sha` in selected branch inventory; it is now copied from the default branch record;
+- ambiguous default-compare control and argparse failures; `--compare-defaults`/`--no-compare` are explicit and JSON format errors remain machine-readable;
+- concurrent warning order; scan warnings are sorted by scope/code/message before emission.
+
+Known intentional boundaries remain: path/patch budgets bound the normalized result after the GitHub REST response arrives, no semantic branch ranking or branch matrix exists yet, and no persistent request/rate-limit budget or backoff layer is implemented. Network root promotion for fork inputs is intentional; agents must retain both `root` and `input_repository` and use explicit refs when the addressed repository must remain the comparison base.
+
 ## Fresh-context continuation brief
 
 The first safe vertical slice is implemented. A continuation agent should run the local suite and then extend the existing boundaries rather than replacing them:

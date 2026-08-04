@@ -27,7 +27,7 @@ Goal: make a cheap, read-only scan useful.
 
 Status: initial slice implemented.
 
-The current implementation provides repository input normalization, GitHub REST access, token discovery, paginated fork discovery, direct and recursive network modes, bounded concurrent default comparisons, exact ref SHA fallback, structured JSON, text output, warnings, and a repo-local launcher. It still needs broader provider fixtures, persistent caching, and production packaging.
+The current implementation provides repository input normalization, GitHub REST access, token discovery, paginated fork discovery, direct and recursive network modes, bounded concurrent default comparisons, exact ref SHA fallback, bounded branch inventory, explicit unavailable/truncated states, structured JSON, text output, warnings, and a repo-local launcher. It still needs broader provider fixtures, persistent caching, and production packaging.
 
 Deliverables:
 
@@ -64,7 +64,7 @@ Goal: expose the work hidden outside default branches.
 
 Status: branch inventory and explicit cross-repository comparison implemented; automatic branch-matrix planning remains.
 
-The current implementation can list all branches for a selected repository and compare any two explicit repository refs. It does not yet enumerate matching/fork-only branches across every discovered repository automatically.
+The current implementation can list branches for a selected repository or for scan results, apply an explicit branch cap without hiding partial state, and compare any two explicit repository refs. It does not yet enumerate matching/fork-only branches across every discovered repository automatically.
 
 Deliverables:
 
@@ -95,7 +95,7 @@ Exit condition:
 
 Goal: let an agent go from a promising relationship to the actual change.
 
-Status: changed-file comparison, commit inspection, and bounded patch output implemented; line-level refinement remains.
+Status: changed-file comparison, commit inspection, bounded patch output, and provider-omitted patch states implemented; line-level refinement remains.
 
 The current implementation can request changed-file metadata/patches and inspect a selected commit with an optional path filter. Patch output has an explicit aggregate byte budget and labels incomplete patches. It does not yet render file content or line ranges independently.
 

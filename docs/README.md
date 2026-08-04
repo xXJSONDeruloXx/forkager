@@ -20,6 +20,6 @@ This directory is the implementation handoff for an agent-first fork-network exp
 ## Current status
 
 - Research and repository scaffold: complete.
-- Runtime implementation: not started.
-- Remote repository: not configured.
+- Runtime implementation: initial CLI and Agent Skills slice complete; local-project validation in progress.
+- Remote repository: [xXJSONDeruloXx/forkager](https://github.com/xXJSONDeruloXx/forkager).
 - GitHub writes: intentionally out of scope.

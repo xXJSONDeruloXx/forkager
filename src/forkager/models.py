@@ -162,18 +162,26 @@ def normalize_compare(
             "files": False,
             "patches": False,
         },
+        "unavailable": {
+            "patches": False,
+        },
     }
     if include_files:
         files = []
         remaining_patch_bytes = max(0, max_patch_bytes)
+        patches_unavailable = False
         for file in payload.get("files") or []:
             patch = file.get("patch")
             patch_truncated = False
-            if isinstance(patch, str):
+            patch_state = "available" if isinstance(patch, str) else "unavailable"
+            if patch_state == "unavailable":
+                patches_unavailable = True
+            else:
                 patch_bytes = patch.encode("utf-8")
                 if len(patch_bytes) > remaining_patch_bytes:
                     patch = patch_bytes[:remaining_patch_bytes].decode("utf-8", errors="ignore")
                     patch_truncated = True
+                    patch_state = "truncated"
                     remaining_patch_bytes = 0
                 else:
                     remaining_patch_bytes -= len(patch_bytes)
@@ -185,6 +193,7 @@ def normalize_compare(
                 "deletions": file.get("deletions"),
                 "changes": file.get("changes"),
                 "patch": patch,
+                "patch_state": patch_state,
                 **({"patch_truncated": True} if patch_truncated else {}),
                 "blob_url": file.get("blob_url"),
                 "raw_url": file.get("raw_url"),
@@ -196,4 +205,5 @@ def normalize_compare(
         }
         result["truncated"]["files"] = len(files) >= 300
         result["truncated"]["patches"] = any(file.get("patch_truncated") for file in files)
+        result["unavailable"]["patches"] = patches_unavailable
     return result

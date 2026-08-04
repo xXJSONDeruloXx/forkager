@@ -146,6 +146,27 @@ class FakeClient:
         }
 
 
+class MissingPatchClient(FakeClient):
+    def compare(self, *args, **kwargs):
+        result = super().compare(*args, **kwargs)
+        if kwargs.get("include_files") and result["files"]:
+            result["files"][0]["patch"] = None
+        return result
+
+
+class UnavailableComparisonClient(FakeClient):
+    def compare(self, *args, **kwargs):
+        raise GitHubAPIError("github_api_error", "Not Found", status=404)
+
+
+class DefaultLastClient(FakeClient):
+    def list_branches(self, owner: str, name: str, *, max_items=None):
+        values = list(self.branches[f"{owner}/{name}"])
+        if f"{owner}/{name}" == "upstream/project":
+            values = values[1:] + values[:1]
+        return values[:max_items] if max_items else values
+
+
 class ServiceTests(unittest.TestCase):
     def setUp(self) -> None:
         self.service = ForkagerService(FakeClient(), workers=2)
@@ -161,6 +182,22 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(result["comparisons"][0]["ahead_by"], 1)
         self.assertEqual(result["comparisons"][0]["behind_by"], 0)
         self.assertEqual(result["comparisons"][0]["files"]["state"], "deferred")
+
+    def test_direct_scan_exact_repository_cap_is_not_marked_partial(self):
+        result = self.service.scan(
+            "upstream/project",
+            max_repositories=1,
+            compare_defaults=False,
+        )
+        self.assertEqual(result["stats"]["discovered_forks"], 1)
+        self.assertFalse(result["truncated"]["repositories"])
+        self.assertFalse(any(warning["code"] == "network_limit" for warning in result["warnings"]))
+
+    def test_unavailable_comparison_does_not_erase_root_sha(self):
+        service = ForkagerService(UnavailableComparisonClient(), workers=2)
+        result = service.scan("upstream/project")
+        self.assertEqual(result["root"]["default_sha"], "base-main")
+        self.assertEqual(result["comparisons"][0]["status"], "unavailable")
 
     def test_network_scan_deduplicates_fork_cycles_and_preserves_parent(self):
         result = self.service.scan(
@@ -188,6 +225,35 @@ class ServiceTests(unittest.TestCase):
         fork = result["repositories"][1]
         self.assertEqual([branch["name"] for branch in fork["branches"]], ["main", "feature/auth"])
 
+    def test_scan_branch_limit_is_explicitly_truncated(self):
+        result = self.service.scan(
+            "upstream/project",
+            include_branches=True,
+            max_branches=1,
+            compare_defaults=False,
+        )
+        self.assertTrue(result["truncated"]["branches"])
+        self.assertTrue(any(warning["code"] == "branch_list_truncated" for warning in result["warnings"]))
+
+    def test_branch_limit_is_explicitly_truncated(self):
+        result = self.service.branches("upstream/project", max_branches=1)
+        self.assertEqual(len(result["branches"]), 1)
+        self.assertTrue(result["truncated"]["branches"])
+        self.assertTrue(result["stats"]["partial"])
+        self.assertEqual(result["warnings"][0]["code"], "branch_list_truncated")
+
+    def test_branch_cap_falls_back_for_default_sha_when_default_is_not_in_prefix(self):
+        service = ForkagerService(DefaultLastClient(), workers=2)
+        result = service.branches("upstream/project", max_branches=1)
+        self.assertEqual(result["repository"]["default_sha"], "base-main")
+        scan = service.scan(
+            "upstream/project",
+            include_branches=True,
+            max_branches=1,
+            compare_defaults=False,
+        )
+        self.assertEqual(scan["root"]["default_sha"], "base-main")
+
     def test_compare_includes_files_only_when_requested(self):
         deferred = self.service.compare(
             "upstream/project:main",
@@ -213,6 +279,29 @@ class ServiceTests(unittest.TestCase):
         self.assertTrue(result["comparison"]["truncated"]["patches"])
         self.assertTrue(file_result["patch_truncated"])
         self.assertLessEqual(len(file_result["patch"].encode("utf-8")), 5)
+        self.assertEqual(result["warnings"][0]["code"], "patch_output_truncated")
+
+    def test_compare_labels_provider_omitted_patches(self):
+        service = ForkagerService(MissingPatchClient(), workers=2)
+        result = service.compare(
+            "upstream/project:main",
+            "alice/project:main",
+            include_files=True,
+        )
+        file_result = result["comparison"]["files"]["items"][0]
+        self.assertEqual(file_result["patch_state"], "unavailable")
+        self.assertTrue(result["comparison"]["unavailable"]["patches"])
+        self.assertEqual(result["warnings"][0]["code"], "patch_unavailable")
+
+    def test_compare_labels_provider_unavailable_comparisons(self):
+        service = ForkagerService(UnavailableComparisonClient(), workers=2)
+        result = service.compare(
+            "upstream/project:main",
+            "alice/project:main",
+        )
+        self.assertEqual(result["comparison"]["status"], "unavailable")
+        self.assertTrue(result["comparison"]["unavailable"]["comparison"])
+        self.assertEqual(result["warnings"][0]["code"], "comparison_unavailable")
 
     def test_compare_fills_a_missing_head_sha_from_branch_metadata(self):
         result = self.service.compare(
@@ -240,6 +329,7 @@ class ServiceTests(unittest.TestCase):
         )
         self.assertTrue(result["commit"]["truncated"]["patches"])
         self.assertTrue(result["commit"]["files"]["items"][0]["patch_truncated"])
+        self.assertEqual(result["warnings"][0]["code"], "patch_output_truncated")
 
     def test_negative_patch_budget_is_rejected(self):
         with self.assertRaises(InputError):

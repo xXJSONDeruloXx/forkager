@@ -59,6 +59,7 @@ This is the working checklist for the first implementation agent. Keep the boxes
 - [x] Implement paginated branch listing.
 - [x] Store branch name, head SHA, protected state, and URL.
 - [x] Mark the default branch explicitly.
+- [x] Mark capped branch inventories as partial without losing the default SHA.
 - [x] Handle branch names with slashes and URL encoding.
 - [x] Support selected-repository inventory.
 - [x] Support network-wide inventory with bounded concurrency.
@@ -90,6 +91,7 @@ This is the working checklist for the first implementation agent. Keep the boxes
 - [x] Add changed-file metadata depth.
 - [x] Add additions/deletions and file statuses.
 - [x] Add bounded patch retrieval through selected file/commit requests.
+- [x] Distinguish provider-omitted patches from output-truncated patches.
 - [x] Add path filtering before patch retrieval.
 - [ ] Add selected old/new blob content retrieval.
 - [ ] Add line-level diff rendering.
@@ -146,6 +148,7 @@ This is the working checklist for the first implementation agent. Keep the boxes
 - [ ] Unit-test branch matching policies.
 - [ ] Unit-test equal, ahead, behind, diverged, and unrelated histories.
 - [x] Unit-test exact ahead/behind field mapping.
+- [x] Unit-test unavailable comparisons, exact repository caps, and capped branch inventories.
 - [ ] Unit-test two-dot versus three-dot labels.
 - [x] Unit-test changed-file and patch truncation.
 - [ ] Unit-test branch names requiring encoding.

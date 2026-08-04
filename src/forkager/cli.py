@@ -7,19 +7,28 @@ import subprocess
 import sys
 from typing import Any
 
-from .errors import ForkagerError
+from .errors import ForkagerError, InputError
 from .github import GitHubClient
 from .models import DEFAULT_MAX_PATCH_BYTES
 from .service import ForkagerService
 
 
+class ForkagerArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        raise InputError(message)
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = ForkagerArgumentParser(
         prog="forkager",
         description="Explore GitHub fork networks and unmerged prior art without cloning every fork.",
     )
     parser.add_argument("--version", action="version", version="forkager 0.1.0")
-    subparsers = parser.add_subparsers(dest="command", required=True)
+    subparsers = parser.add_subparsers(
+        dest="command",
+        required=True,
+        parser_class=ForkagerArgumentParser,
+    )
 
     scan = subparsers.add_parser("scan", help="Discover forks and compare default branches")
     add_connection_options(scan)
@@ -28,7 +37,21 @@ def build_parser() -> argparse.ArgumentParser:
     scan.add_argument("--max-repositories", type=int, default=100)
     scan.add_argument("--workers", type=int, default=8)
     scan.add_argument("--include-branches", action="store_true")
-    scan.add_argument("--no-compare", action="store_true")
+    scan.add_argument("--max-branches", type=int)
+    compare_defaults = scan.add_mutually_exclusive_group()
+    compare_defaults.add_argument(
+        "--compare-defaults",
+        dest="compare_defaults",
+        action="store_true",
+        default=True,
+        help="Compare discovered default branches (the default)",
+    )
+    compare_defaults.add_argument(
+        "--no-compare",
+        dest="compare_defaults",
+        action="store_false",
+        help="Skip default-branch comparisons",
+    )
     scan.add_argument("--files", action="store_true", help="Include changed-file patches")
     scan.add_argument("--max-patch-bytes", type=int, default=DEFAULT_MAX_PATCH_BYTES)
     scan.add_argument("--format", choices=("text", "json"), default="text")
@@ -136,11 +159,25 @@ def print_result(result: dict[str, Any], output_format: str) -> None:
         print(f"warning: {warning.get('code')}: {warning.get('message')}", file=sys.stderr)
 
 
+def output_format_from_argv(argv: list[str]) -> str:
+    for index, value in enumerate(argv):
+        if value == "--format" and index + 1 < len(argv):
+            if argv[index + 1] in {"text", "json"}:
+                return argv[index + 1]
+        if value.startswith("--format="):
+            candidate = value.split("=", 1)[1]
+            if candidate in {"text", "json"}:
+                return candidate
+    return "text"
+
+
 def run(argv: list[str] | None = None) -> int:
     parser = build_parser()
-    args = parser.parse_args(argv)
-    output_format = getattr(args, "format", "text")
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    output_format = output_format_from_argv(raw_argv)
     try:
+        args = parser.parse_args(raw_argv)
+        output_format = getattr(args, "format", output_format)
         client = GitHubClient(
             api_url=args.api_url,
             token=token_from_environment(args.token),
@@ -153,7 +190,8 @@ def run(argv: list[str] | None = None) -> int:
                 network=args.network,
                 max_repositories=args.max_repositories,
                 include_branches=args.include_branches,
-                compare_defaults=not args.no_compare,
+                max_branches=args.max_branches,
+                compare_defaults=args.compare_defaults,
                 include_files=args.files,
                 max_patch_bytes=args.max_patch_bytes,
             )

@@ -29,6 +29,7 @@ class ForkagerService:
         network: str = "direct",
         max_repositories: int = 100,
         include_branches: bool = False,
+        max_branches: int | None = None,
         compare_defaults: bool = True,
         include_files: bool = False,
         max_patch_bytes: int = DEFAULT_MAX_PATCH_BYTES,
@@ -37,6 +38,8 @@ class ForkagerService:
             raise InputError("network must be direct or network")
         if max_repositories < 1:
             raise InputError("max_repositories must be at least 1")
+        if max_branches is not None and max_branches < 1:
+            raise InputError("max_branches must be at least 1 when provided")
         self._validate_patch_budget(max_patch_bytes)
 
         input_owner, input_name = split_full_name(input_value)
@@ -63,13 +66,19 @@ class ForkagerService:
             parent_owner, parent_name = split_full_name(parent["full_name"])
             remaining = max_repositories - len(discovered)
             if remaining <= 0:
-                truncated = True
+                # Direct scans can be complete when the final page ended exactly
+                # at the configured cap. Recursive scans still have queued nodes
+                # whose descendants have not been inspected.
+                truncated = network == "network" and bool(pending)
                 break
             try:
-                forks = self.client.list_forks(parent_owner, parent_name, max_items=remaining)
+                forks = self.client.list_forks(parent_owner, parent_name, max_items=remaining + 1)
             except ForkagerError as error:
                 warnings.append(self._warning(error, scope=parent["full_name"]))
                 continue
+            if len(forks) > remaining:
+                truncated = True
+                forks = forks[:remaining]
             for fork_payload in forks:
                 try:
                     fork = normalize_repository(fork_payload)
@@ -89,7 +98,6 @@ class ForkagerService:
                 if network == "network":
                     pending.append(fork)
                 if len(discovered) >= max_repositories:
-                    truncated = True
                     break
             if truncated:
                 break
@@ -110,11 +118,12 @@ class ForkagerService:
                 repositories.append(input_repo)
         repositories.extend(discovered)
 
-        self._populate_default_branches(
+        branches_truncated = self._populate_default_branches(
             anchor_repo,
             repositories,
             warnings,
             include_branches=include_branches,
+            max_branches=max_branches,
         )
 
         comparisons: list[dict[str, Any]] = []
@@ -146,8 +155,9 @@ class ForkagerService:
             head_name = comparison["head"]["repository"]
             if head_name in by_name and comparison["head"].get("sha"):
                 by_name[head_name]["default_sha"] = comparison["head"]["sha"]
-            if anchor_repo["full_name"] == comparison["base"]["repository"]:
-                anchor_repo["default_sha"] = comparison["base"].get("sha")
+            base_sha = comparison["base"].get("sha")
+            if anchor_repo["full_name"] == comparison["base"]["repository"] and base_sha:
+                anchor_repo["default_sha"] = base_sha
 
         return {
             "schema_version": SCHEMA_VERSION,
@@ -158,6 +168,7 @@ class ForkagerService:
                 "network": network,
                 "max_repositories": max_repositories,
                 "include_branches": include_branches,
+                "max_branches": max_branches,
                 "compare_defaults": compare_defaults,
                 "include_files": include_files,
                 "max_patch_bytes": max_patch_bytes,
@@ -166,7 +177,18 @@ class ForkagerService:
             "input_repository": compact_repository(input_repo),
             "repositories": [compact_repository(repo) for repo in repositories],
             "comparisons": comparisons,
-            "warnings": warnings,
+            "truncated": {
+                "repositories": truncated,
+                "branches": branches_truncated,
+            },
+            "warnings": sorted(
+                warnings,
+                key=lambda warning: (
+                    str(warning.get("scope", "")),
+                    str(warning.get("code", "")),
+                    str(warning.get("message", "")),
+                ),
+            ),
             "stats": {
                 "repositories": len(repositories),
                 "discovered_forks": len(discovered),
@@ -177,14 +199,38 @@ class ForkagerService:
         }
 
     def branches(self, input_value: str, *, max_branches: int | None = None) -> dict[str, Any]:
+        if max_branches is not None and max_branches < 1:
+            raise InputError("max_branches must be at least 1 when provided")
         owner, name = split_full_name(input_value)
         payload = self.client.get_repository(owner, name)
         repo = normalize_repository(payload, f"{owner}/{name}")
-        branch_payloads = self.client.list_branches(owner, name, max_items=max_branches)
+        request_limit = max_branches + 1 if max_branches is not None else None
+        branch_payloads = self.client.list_branches(owner, name, max_items=request_limit)
+        branches_truncated = max_branches is not None and len(branch_payloads) > max_branches
+        if branches_truncated:
+            branch_payloads = branch_payloads[:max_branches]
         branches = [
             normalize_branch(branch, repo.get("default_branch"))
             for branch in branch_payloads
         ]
+        warnings = []
+        default = next((branch for branch in branches if branch["is_default"]), None)
+        if default and default.get("sha"):
+            repo["default_sha"] = default["sha"]
+        elif repo.get("default_branch"):
+            try:
+                default_payload = self.client.get_branch(owner, name, repo["default_branch"])
+                repo["default_sha"] = (default_payload.get("commit") or {}).get("sha")
+            except ForkagerError as error:
+                warnings.append(self._warning(error, scope=repo["full_name"]))
+        if branches_truncated:
+            warnings.append({
+                "code": "branch_list_truncated",
+                "message": f"Branch output was limited to {max_branches} branches.",
+                "scope": repo["full_name"],
+                "retryable": False,
+                "next_action": "Increase --max-branches or omit the limit.",
+            })
         return {
             "schema_version": SCHEMA_VERSION,
             "kind": "forkager.branches",
@@ -192,8 +238,9 @@ class ForkagerService:
             "request": {"repository": repo["full_name"], "max_branches": max_branches},
             "repository": compact_repository(repo),
             "branches": branches,
-            "warnings": [],
-            "stats": {"branches": len(branches)},
+            "warnings": warnings,
+            "truncated": {"branches": branches_truncated},
+            "stats": {"branches": len(branches), "partial": branches_truncated},
         }
 
     def compare(
@@ -209,14 +256,39 @@ class ForkagerService:
         head_repo, head_ref = parse_ref_spec(head_spec)
         base_owner, base_name = split_full_name(base_repo)
         head_owner, _ = split_full_name(head_repo)
-        payload = self.client.compare(
-            base_owner,
-            base_name,
-            base_ref,
-            head_owner,
-            head_ref,
-            include_files=include_files,
-        )
+        try:
+            payload = self.client.compare(
+                base_owner,
+                base_name,
+                base_ref,
+                head_owner,
+                head_ref,
+                include_files=include_files,
+            )
+        except ForkagerError as error:
+            if not self._is_unavailable_comparison_error(error):
+                raise
+            comparison = self._unavailable_comparison(
+                base_repo,
+                base_ref,
+                head_repo,
+                head_ref,
+                relation="same-repository" if base_repo == head_repo else "cross-repository",
+                error=error,
+            )
+            return {
+                "schema_version": SCHEMA_VERSION,
+                "kind": "forkager.compare",
+                "observed_at": observed_at(),
+                "request": {
+                    "base": base_spec,
+                    "head": head_spec,
+                    "include_files": include_files,
+                    "max_patch_bytes": max_patch_bytes,
+                },
+                "comparison": comparison,
+                "warnings": [self._comparison_unavailable_warning(error, scope=f"{base_spec}...{head_spec}")],
+            }
         comparison = normalize_compare(
             payload,
             base_repository=base_repo,
@@ -261,6 +333,7 @@ class ForkagerService:
         files = []
         remaining_patch_bytes = max_patch_bytes
         patches_truncated = False
+        patches_unavailable = False
         for file in payload.get("files") or []:
             if path:
                 normalized_path = path.strip("/")
@@ -287,17 +360,47 @@ class ForkagerService:
             }
             if include_patch:
                 patch = file.get("patch")
-                if isinstance(patch, str):
+                patch_state = "available" if isinstance(patch, str) else "unavailable"
+                if patch_state == "unavailable":
+                    patches_unavailable = True
+                else:
                     patch_bytes = patch.encode("utf-8")
                     if len(patch_bytes) > remaining_patch_bytes:
                         patch = patch_bytes[:remaining_patch_bytes].decode("utf-8", errors="ignore")
                         item["patch_truncated"] = True
                         patches_truncated = True
+                        patch_state = "truncated"
                         remaining_patch_bytes = 0
                     else:
                         remaining_patch_bytes -= len(patch_bytes)
+                item["patch_state"] = patch_state
                 item["patch"] = patch
             files.append(item)
+        warnings = []
+        if len(files) >= 300:
+            warnings.append({
+                "code": "file_list_may_be_truncated",
+                "message": "GitHub may cap commit file details at 300 files.",
+                "scope": commit_spec,
+                "retryable": False,
+                "next_action": "Use a narrower path or compare a smaller range.",
+            })
+        if patches_truncated:
+            warnings.append({
+                "code": "patch_output_truncated",
+                "message": "Patch output was cut at the configured byte budget.",
+                "scope": commit_spec,
+                "retryable": False,
+                "next_action": "Increase --max-patch-bytes or narrow the path.",
+            })
+        if patches_unavailable:
+            warnings.append({
+                "code": "patch_unavailable",
+                "message": "The provider did not include patch text for one or more files.",
+                "scope": commit_spec,
+                "retryable": False,
+                "next_action": "Inspect the file/blob directly; binary, generated, or large files may omit patches.",
+            })
         return {
             "schema_version": SCHEMA_VERSION,
             "kind": "forkager.inspect",
@@ -325,16 +428,11 @@ class ForkagerService:
                     "files": len(files) >= 300,
                     "patches": patches_truncated,
                 },
+                "unavailable": {
+                    "patches": patches_unavailable,
+                },
             },
-            "warnings": [
-                {
-                    "code": "file_list_may_be_truncated",
-                    "message": "GitHub may cap commit file details at 300 files.",
-                    "scope": commit_spec,
-                    "retryable": False,
-                    "next_action": "Use a narrower path or compare a smaller range.",
-                }
-            ] if len(files) >= 300 else [],
+            "warnings": warnings,
         }
 
     @staticmethod
@@ -349,42 +447,54 @@ class ForkagerService:
         warnings: list[dict[str, Any]],
         *,
         include_branches: bool,
-    ) -> None:
-        if include_branches:
-            targets_by_name = {anchor["full_name"]: anchor}
-            targets_by_name.update(
-                {repo["full_name"]: repo for repo in repositories}
-            )
-            targets = list(targets_by_name.values())
-        else:
+        max_branches: int | None,
+    ) -> bool:
+        branches_truncated = False
+        if not include_branches:
             targets = [anchor]
-
             if not anchor.get("default_branch"):
-                return
+                return False
             owner, name = split_full_name(anchor["full_name"])
             try:
                 branch = self.client.get_branch(owner, name, anchor["default_branch"])
                 anchor["default_sha"] = (branch.get("commit") or {}).get("sha")
             except ForkagerError as error:
                 warnings.append(self._warning(error, scope=anchor["full_name"]))
-            return
+            return False
 
-        def load(repo: dict[str, Any]) -> tuple[str, list[dict[str, Any]] | None, str | None]:
+        targets_by_name = {anchor["full_name"]: anchor}
+        targets_by_name.update(
+            {repo["full_name"]: repo for repo in repositories}
+        )
+        targets = list(targets_by_name.values())
+
+        def load(repo: dict[str, Any]) -> tuple[str, list[dict[str, Any]] | None, ForkagerError | None, bool]:
             owner, name = split_full_name(repo["full_name"])
             try:
-                payload = self.client.list_branches(owner, name)
-                return repo["full_name"], payload, None
+                request_limit = max_branches + 1 if max_branches is not None else None
+                payload = self.client.list_branches(owner, name, max_items=request_limit)
+                is_truncated = max_branches is not None and len(payload) > max_branches
+                return repo["full_name"], payload[:max_branches] if is_truncated else payload, None, is_truncated
             except ForkagerError as error:
-                return repo["full_name"], None, error
+                return repo["full_name"], None, error, False
 
         with ThreadPoolExecutor(max_workers=self.workers) as executor:
             futures = [executor.submit(load, repo) for repo in targets]
             for future in as_completed(futures):
-                full_name, payload, error = future.result()
+                full_name, payload, error, is_truncated = future.result()
                 repo = next(item for item in targets if item["full_name"] == full_name)
                 if error:
                     warnings.append(self._warning(error, scope=full_name))
                     continue
+                if is_truncated:
+                    branches_truncated = True
+                    warnings.append({
+                        "code": "branch_list_truncated",
+                        "message": f"Branch output was limited to {max_branches} branches.",
+                        "scope": full_name,
+                        "retryable": False,
+                        "next_action": "Increase --max-branches or omit the limit.",
+                    })
                 repo["branches"] = [
                     normalize_branch(branch, repo.get("default_branch"))
                     for branch in payload or []
@@ -395,6 +505,14 @@ class ForkagerService:
                 )
                 if default and default.get("sha"):
                     repo["default_sha"] = default["sha"]
+                elif repo.get("default_branch"):
+                    owner, name = split_full_name(repo["full_name"])
+                    try:
+                        default_payload = self.client.get_branch(owner, name, repo["default_branch"])
+                        repo["default_sha"] = (default_payload.get("commit") or {}).get("sha")
+                    except ForkagerError as error:
+                        warnings.append(self._warning(error, scope=full_name))
+        return branches_truncated
 
     def _compare_defaults(
         self,
@@ -436,9 +554,23 @@ class ForkagerService:
                     max_patch_bytes=max_patch_bytes,
                 )
                 comparison["relation"] = "cross-fork-default"
+                for warning in self._comparison_warnings(comparison):
+                    warning["scope"] = repo["full_name"]
+                    warnings.append(warning)
                 self._fill_missing_shas(comparison, warnings, scope=repo["full_name"])
                 return comparison, repo["full_name"], None
             except ForkagerError as error:
+                if self._is_unavailable_comparison_error(error):
+                    comparison = self._unavailable_comparison(
+                        anchor["full_name"],
+                        base_ref,
+                        repo["full_name"],
+                        head_ref,
+                        relation="cross-fork-default",
+                        error=error,
+                    )
+                    warnings.append(self._comparison_unavailable_warning(error, scope=repo["full_name"]))
+                    return comparison, repo["full_name"], None
                 return None, repo["full_name"], error
 
         results: list[dict[str, Any]] = []
@@ -501,6 +633,70 @@ class ForkagerService:
         }
 
     @staticmethod
+    def _is_unavailable_comparison_error(error: ForkagerError) -> bool:
+        return error.status in {404, 409}
+
+    @staticmethod
+    def _comparison_unavailable_warning(error: ForkagerError, *, scope: str) -> dict[str, Any]:
+        warning = {
+            "code": "comparison_unavailable",
+            "message": error.message,
+            "scope": scope,
+            "retryable": error.retryable,
+            "next_action": "Verify that both refs exist and belong to the same GitHub fork network; inspect each ref directly when needed.",
+        }
+        if error.status is not None:
+            warning["provider_status"] = error.status
+        return warning
+
+    @staticmethod
+    def _unavailable_comparison(
+        base_repository: str,
+        base_ref: str,
+        head_repository: str,
+        head_ref: str,
+        *,
+        relation: str,
+        error: ForkagerError,
+    ) -> dict[str, Any]:
+        def sha_hint(ref: str) -> str | None:
+            return ref if re.fullmatch(r"[0-9a-fA-F]{7,64}", ref) else None
+
+        return {
+            "relation": relation,
+            "base": {
+                "repository": base_repository,
+                "ref": base_ref,
+                "sha": sha_hint(base_ref),
+            },
+            "head": {
+                "repository": head_repository,
+                "ref": head_ref,
+                "sha": sha_hint(head_ref),
+            },
+            "merge_base_sha": None,
+            "status": "unavailable",
+            "unavailable_reason": error.code,
+            "ahead_by": None,
+            "behind_by": None,
+            "total_commits": None,
+            "commits": [],
+            "files": {"state": "deferred"},
+            "urls": {
+                "compare": f"https://github.com/{base_repository}/compare/{base_ref}...{head_repository}:{head_ref}",
+            },
+            "truncated": {
+                "commits": False,
+                "files": False,
+                "patches": False,
+            },
+            "unavailable": {
+                "comparison": True,
+                "patches": False,
+            },
+        }
+
+    @staticmethod
     def _comparison_warnings(comparison: dict[str, Any]) -> list[dict[str, Any]]:
         warnings: list[dict[str, Any]] = []
         if comparison.get("status") == "unavailable":
@@ -526,6 +722,22 @@ class ForkagerService:
                 "scope": "comparison",
                 "retryable": False,
                 "next_action": "Narrow by path or inspect smaller ranges.",
+            })
+        if comparison.get("truncated", {}).get("patches"):
+            warnings.append({
+                "code": "patch_output_truncated",
+                "message": "Patch output was cut at the configured byte budget.",
+                "scope": "comparison",
+                "retryable": False,
+                "next_action": "Increase --max-patch-bytes or narrow the selected work.",
+            })
+        if comparison.get("unavailable", {}).get("patches"):
+            warnings.append({
+                "code": "patch_unavailable",
+                "message": "The provider did not include patch text for one or more files.",
+                "scope": "comparison",
+                "retryable": False,
+                "next_action": "Inspect the file/blob directly; binary, generated, or large files may omit patches.",
             })
         return warnings
 

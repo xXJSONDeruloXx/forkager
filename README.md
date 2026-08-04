@@ -43,7 +43,7 @@ uv pip install --python .venv/bin/python -e .
 Authenticate with an existing GitHub CLI session, GITHUB_TOKEN, or GH_TOKEN. Then scan:
 
 ~~~sh
-forkager scan OWNER/REPO --network network --max-repositories 100 --format json
+forkager scan OWNER/REPO --network network --max-repositories 100 --max-branches 200 --format json
 ~~~
 
 Progressively inspect a result:
@@ -54,7 +54,7 @@ forkager compare ROOT/REPO:main FORK/REPO:feature/auth --format json
 forkager inspect FORK/REPO@COMMIT_SHA --path src --patch --max-patch-bytes 50000 --format json
 ~~~
 
-The CLI is read-only. Use JSON for agent workflows and text for quick human triage. Patch output is bounded by default; `--max-patch-bytes` makes that budget explicit.
+The CLI is read-only. Use JSON for agent workflows and text for quick human triage. Patch output is bounded by default; `--max-patch-bytes 0` requests changed-file metadata without emitted patch bytes. Path and patch limits currently bound the normalized result, not the provider response size.
 
 ## Agent skill
 
